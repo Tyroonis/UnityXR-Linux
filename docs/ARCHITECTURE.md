@@ -61,6 +61,9 @@ Per frame, on Unity's graphics thread (`native/src/unity/display_provider.cpp`):
 
 1. **`PopulateNextFrameDesc`**: `pollEvents` -> `xrWaitFrame` -> `xrBeginFrame` -> `xrLocateViews` (view and app space). The eye poses (relative to the head) and
    field of view are handed to Unity, which then renders one pass (single-pass instanced texture array) or two (multi-pass) into **its own textures**.
+   The frame stays "open" until submit: the input subsystem's `BeforeRender` update (which follows `PopulateNextFrameDesc`) predicts the head
+   pose for the open frame's `predictedDisplayTime` and tags it with the frame's sequence number (`core/frame_timing.h`). The layer pose in
+   `xrEndFrame` is that tagged pose, i.e. exactly the pose Unity rendered with.
 2. **`SubmitCurrentFrame`**: the plug-in transitions the Unity textures with `AccessTexture`, then calls `IUnityGraphicsVulkan::AccessQueue(flush = true)`.
    Inside that callback it acquires and waits for the OpenXR swapchain image, records its own command buffer that **copies** the Unity eye textures into the
    swapchain image, releases the image and calls `xrEndFrame` with a **projection layer**.
