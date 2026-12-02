@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Tyroonis
 using System;
+using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -151,7 +152,15 @@ namespace Tyroonis.XR.LinuxXR.Editor
             Line("Copy + submit", $"{s.submitMs:0.00} ms (CPU)");
             ulong total = Math.Max(1, s.framesBegun);
             Line("Frames", $"{s.framesBegun} begun, {s.framesRendered} shown, {s.framesEmpty} empty");
-            Line("Missed display frames", $"{s.framesMissed} ({100.0 * s.framesMissed / (s.framesBegun + s.framesMissed + 1e-9):0.0} %)");
+            if (s.structSize >= Marshal.SizeOf<LinuxXRNative.Stats>())
+            {
+                Line("Pipeline", $"{s.framesBegun} begun → {s.framesCopied} copied → {s.framesEnded} accepted by runtime (xrEndFrame)");
+                Line("Submitted late", $"{s.framesLate} ({100.0 * s.framesLate / total:0.0} %) after predicted display time");
+                ulong poses = s.posesMatched + s.posesFallback;
+                Line("Layer pose = rendered pose", poses > 0 ? $"{100.0 * s.posesMatched / poses:0.0} % ({s.posesFallback} fallback)" : "-");
+            }
+            // Gaps in the runtime's predicted display times between our frames; OpenXR does not report what the headset displayed.
+            Line("Skipped display slots", $"{s.framesMissed} ({100.0 * s.framesMissed / (s.framesBegun + s.framesMissed + 1e-9):0.0} %, runtime timeline)");
             Line("Dropped by Unity", $"{s.framesDropped} ({100.0 * s.framesDropped / total:0.0} %)");
             if (s.framesNoRender > 0) Line("Headset idle (no render)", s.framesNoRender.ToString());
             Line("Eye resolution", s.eyeWidth > 0
