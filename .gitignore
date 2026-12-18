@@ -12,3 +12,7 @@ unity/Packages/com.tyroonis.xr.linuxopenxr/Runtime/Native~/libLinuxXR.so
 
 # Local machine data
 docs/system-report.txt
+
+# Locally built SteamVR workaround
+/scripts/steamvr/force.c
+/scripts/steamvr/force.so
