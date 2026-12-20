@@ -51,6 +51,11 @@ namespace Tyroonis.XR.LinuxXR
             public int vulkanChecked;
             public int vulkanComplete;
             public long swapchainFormat;
+            public ulong framesCopied;
+            public ulong framesEnded;
+            public ulong framesLate;
+            public ulong posesMatched;
+            public ulong posesFallback;
         }
 
         [DllImport(Lib, EntryPoint = "LinuxXR_GetStats")]

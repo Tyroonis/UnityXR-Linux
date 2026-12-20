@@ -6,6 +6,22 @@ follows [Semantic Versioning](https://semver.org/) (pre-1.0: minor versions may 
 
 ## [Unreleased]
 
+### Fixed
+- Head-rotation judder in the headset: the camera pose was predicted one display period (~14 ms at 72 Hz) past the
+  display time of the frame Unity renders, and the layer pose sent with `xrEndFrame` was the pose of the previous
+  frame (snapshotted in `PopulateNextFrameDesc`, before Unity's `BeforeRender` update). The runtime then reprojected
+  each image by the wrong amount, proportional to head speed. Poses are now predicted for the open frame's
+  `predictedDisplayTime`, tagged with that frame, and the layer uses exactly the pose Unity rendered with.
+  `LINUXXR_LEGACY_POSE_TIMING=1` restores the old behaviour for A/B comparison.
+
+### Added
+- Per-frame timing ring (xrWaitFrame, xrBeginFrame, BeforeRender pose sample, submit, acquire, copy, fence wait,
+  release, xrEndFrame, margin to the predicted display time, VkResult), written as `frames-<time>.csv` next to
+  `linuxxr.log` when Play stops, plus a summary log line.
+- Statistics: frames copied, accepted by the runtime, ended after their display time, layer-pose match rate.
+  "Missed display frames" is now labelled "Skipped display slots": it counts gaps in the runtime's predicted
+  display times, not frames the headset failed to show (OpenXR does not report that).
+
 ## [0.3.3] - 2026-10-13
 
 ### Changed

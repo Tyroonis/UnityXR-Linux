@@ -8,10 +8,13 @@
 // Feature names/usages match Unity's CommonUsages -> they work with InputDevices.TryGetFeatureValue,
 // the Input System (<XRController>{LeftHand}/devicePosition, {TriggerButton} ...), XRI and HurricaneVR (XR input).
 // Head tracking for the camera ALWAYS comes from the input subsystem in Unity (CenterEyePosition/Rotation);
-// the head pose reported in BeforeRender is passed on to the display (layer poses).
+// the head pose reported in BeforeRender is passed on to the display (layer poses), tagged with the frame
+// it was predicted for so the display only uses it for that frame.
 
+#include <chrono>
 #include <cstring>
 
+#include "core/frame_timing.h"
 #include "core/log.h"
 #include "core/xr_math.h"
 #include "unity/provider_context.h"
@@ -136,12 +139,24 @@ unsigned int trackingFlags(bool pos, bool rot, bool vel) {
   return f;
 }
 
-// Time for which poses are predicted: the frame Unity renders next.
-XrTime targetTime() {
-  auto& x = context().xr;
-  XrTime t = x.lastPredictedDisplayTime();
-  if (t != 0) return t + x.lastPredictedPeriod();
-  return x.now();
+// Time for which poses are predicted, and the frame they belong to (0 = no frame open).
+// Unity samples the BeforeRender pose after PopulateNextFrameDesc began the frame, so the target is that
+// frame's predicted display time - not one period later (that over-predicted by a whole frame).
+XrTime targetTime(uint64_t& seq) {
+  auto& c = context();
+  auto& x = c.xr;
+  seq = 0;
+  XrTime last = x.lastPredictedDisplayTime();
+  XrDuration period = x.lastPredictedPeriod();
+  if (c.legacyPoseTiming) return last != 0 ? last + period : x.now();
+  XrTime open;
+  {
+    std::lock_guard<std::mutex> l(c.head.mutex);
+    seq = c.head.openSeq;
+    open = c.head.openTime;
+  }
+  XrTime t = poseTargetTime(open, last, period);
+  return t != 0 ? t : x.now();
 }
 
 void refreshCache(UnityXRInputUpdateType type) {
@@ -151,7 +166,8 @@ void refreshCache(UnityXRInputUpdateType type) {
     return;
   }
   if (type == kUnityXRInputUpdateTypeDynamic) c.xrInput.sync();
-  XrTime t = targetTime();
+  uint64_t seq = 0;
+  XrTime t = targetTime(seq);
   if (t == 0) return;
   XrPosef head;
   XrSpaceLocationFlags flags = 0;
@@ -164,6 +180,9 @@ void refreshCache(UnityXRInputUpdateType type) {
       std::lock_guard<std::mutex> l(c.head.mutex);
       c.head.pose = head;
       c.head.valid = true;
+      c.head.poseSeq = seq;
+      c.head.poseSteadyNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
     }
   } else {
     g.cache.headFlags = 0;

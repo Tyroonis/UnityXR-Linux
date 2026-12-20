@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "check.h"
+#include "core/frame_timing.h"
 #include "core/log.h"
 #include "core/runtime_select.h"
 #include "core/vk_api.h"
@@ -1001,6 +1002,31 @@ static void testPreInitWithoutRuntime() {
   fs::remove_all(dir, ec);
 }
 
+// Regression: poses used to be predicted for openTime + period (one display period too far) and the layer
+// pose was taken before Unity sampled its BeforeRender pose, so the headset reprojected with the wrong pose.
+static void testFrameTiming() {
+  const XrDuration p = 13'888'889;  // 72 Hz
+  const XrTime t = 1'000'000'000;
+  // Frame open (between xrBeginFrame and submit): predict for exactly its display time.
+  CHECK_EQ(poseTargetTime(t, t, p), t);
+  // No frame open: next display slot after the last prediction.
+  CHECK_EQ(poseTargetTime(0, t, p), t + p);
+  // Nothing waited for yet.
+  CHECK_EQ(poseTargetTime(0, 0, p), XrTime{0});
+
+  CHECK_EQ(skippedIntervals(t, t + p, p), 0L);
+  CHECK_EQ(skippedIntervals(t, t + 2 * p, p), 1L);
+  CHECK_EQ(skippedIntervals(t, t + 3 * p + p / 3, p), 2L);
+  CHECK_EQ(skippedIntervals(t, t + p + p / 3, p), 0L);   // jitter below half a period is no skip
+  CHECK_EQ(skippedIntervals(t, t - p, p), 0L);           // backwards step
+  CHECK_EQ(skippedIntervals(0, t, p), 0L);               // first frame
+  CHECK_EQ(skippedIntervals(t, t + p, 0), 0L);           // no period reported
+
+  CHECK(poseBelongsToFrame(5, 5));
+  CHECK(!poseBelongsToFrame(4, 5));  // pose of the previous frame
+  CHECK(!poseBelongsToFrame(0, 0));  // sampled with no frame open
+}
+
 int main() {
   setLogSink(collectLog, nullptr);  // do not print warnings from the functions under test to stderr
 
@@ -1014,6 +1040,7 @@ int main() {
   testXrMath();
   testChooseDevice();
   testPreInitWithoutRuntime();
+  testFrameTiming();
 
   return lxr_test::summary("linuxxr_core_tests");
 }

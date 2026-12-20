@@ -31,10 +31,16 @@ struct PluginSettings {
 
 // Head pose with which Unity renders the current frame (set by the input subsystem in BeforeRender,
 // used by the display for the layer poses on submit). OpenXR coordinates, app space.
+// The frame fields are written by the display (gfx thread) and tell the input subsystem which frame is
+// open, so the BeforeRender pose is predicted for that frame's display time and tagged with it.
 struct HeadSnapshot {
   std::mutex mutex;
   XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}};
   bool valid = false;
+  uint64_t poseSeq = 0;      // frame the pose was sampled for (0 = no frame open at sampling time)
+  int64_t poseSteadyNs = 0;  // when BeforeRender sampled it (diagnostics)
+  uint64_t openSeq = 0;      // frame between xrBeginFrame and SubmitCurrentFrame (0 = none)
+  XrTime openTime = 0;       // its predicted display time
   // Eyes relative to the head (from the display via xrLocateViews in VIEW space)
   XrPosef eyeInHead[2] = {{{0, 0, 0, 1}, {-0.032f, 0, 0}}, {{0, 0, 0, 1}, {0.032f, 0, 0}}};
 };
@@ -48,6 +54,11 @@ struct FrameStats {
   std::atomic<uint64_t> framesNoRender{0};   // runtime said shouldRender = false (headset off/idle)
   std::atomic<uint64_t> framesMissed{0};     // display intervals skipped between two predicted times
   std::atomic<uint64_t> framesDropped{0};    // frame begun but Unity never submitted it
+  std::atomic<uint64_t> framesCopied{0};     // copy into the swapchain image submitted to the GPU
+  std::atomic<uint64_t> framesEnded{0};      // xrEndFrame returned success (= accepted by the runtime)
+  std::atomic<uint64_t> framesLate{0};       // xrEndFrame called after the frame's predicted display time
+  std::atomic<uint64_t> posesMatched{0};     // layer pose = BeforeRender pose sampled for this frame
+  std::atomic<uint64_t> posesFallback{0};    // no matching BeforeRender pose -> pose from before the frame
   std::atomic<float> headsetFps{0};          // rate of xrEndFrame calls
   std::atomic<float> appFps{0};              // rate of Unity frames (PopulateNextFrameDesc)
   std::atomic<float> waitFrameMs{0};         // time blocked in xrWaitFrame
@@ -61,6 +72,7 @@ struct FrameStats {
 
   void reset() {
     framesBegun = framesRendered = framesEmpty = framesNoRender = framesMissed = framesDropped = 0;
+    framesCopied = framesEnded = framesLate = posesMatched = posesFallback = 0;
     headsetFps = appFps = waitFrameMs = submitMs = displayPeriodMs = 0;
     eyeWidth = eyeHeight = 0;
     swapchainFormat = 0;
@@ -100,6 +112,9 @@ struct ProviderContext {
 
   HeadSnapshot head;
   FrameStats stats;
+  // LINUXXR_LEGACY_POSE_TIMING=1: previous pose timing (predict one period further, layer pose taken in
+  // PopulateNextFrameDesc). Only for A/B comparison.
+  std::atomic<bool> legacyPoseTiming{false};
 
   // Vulkan check at session start: required device extensions the Unity device lacks
   // (only those the GPU supports and that can be detected; empty = complete)

@@ -76,6 +76,11 @@ struct LinuxXRStats {
   int vulkanChecked;          // 1 = extension check ran (at session start)
   int vulkanComplete;         // 1 = all required extensions present
   long long swapchainFormat;  // VkFormat
+  unsigned long long framesCopied;   // copy into the swapchain image submitted
+  unsigned long long framesEnded;    // xrEndFrame succeeded (accepted by the runtime)
+  unsigned long long framesLate;     // xrEndFrame after the frame's predicted display time
+  unsigned long long posesMatched;   // layer pose = pose Unity rendered the frame with
+  unsigned long long posesFallback;  // no BeforeRender pose for the frame -> older pose
 };
 
 extern "C" {
@@ -165,6 +170,11 @@ UNITY_INTERFACE_EXPORT void LinuxXR_GetStats(LinuxXRStats* out, int size) {
     s.vulkanComplete = c.vkMissingRequired.empty() ? 1 : 0;
   }
   s.swapchainFormat = st.swapchainFormat;
+  s.framesCopied = st.framesCopied;
+  s.framesEnded = st.framesEnded;
+  s.framesLate = st.framesLate;
+  s.posesMatched = st.posesMatched;
+  s.posesFallback = st.posesFallback;
   int n = size < s.structSize ? size : s.structSize;
   std::memcpy(out, &s, static_cast<size_t>(n));
   out->structSize = s.structSize;

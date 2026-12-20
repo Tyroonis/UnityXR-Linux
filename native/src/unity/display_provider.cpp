@@ -20,10 +20,14 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <string>
 
 #include "IUnityGraphics.h"
 #include "IUnityGraphicsVulkan.h"
+#include "core/frame_timing.h"
 #include "core/log.h"
 #include "core/vk_api.h"
 #include "core/xr_math.h"
@@ -36,6 +40,30 @@ using Clock = std::chrono::steady_clock;
 float msSince(Clock::time_point t) {
   return std::chrono::duration<float, std::milli>(Clock::now() - t).count();
 }
+int64_t steadyNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+
+// ---- Per-frame timing ring (diagnostics) -----------------------------------------
+// One record per begun frame, written on the graphics thread only; dumped as CSV when the display
+// stops (never in the frame path). Steady-clock ns; XrTime values are the runtime's clock.
+struct FrameRecord {
+  uint64_t seq = 0;
+  int64_t waitStart = 0, waitEnd = 0, beginEnd = 0;  // xrWaitFrame entry/return, xrBeginFrame return
+  XrTime predicted = 0;
+  XrDuration period = 0;
+  long skipped = 0;                                 // display intervals skipped since the previous frame
+  int64_t poseSampled = 0;                          // BeforeRender sample used for the layer (0 = fallback)
+  int64_t submit = 0, queueCb = 0;                  // SubmitCurrentFrame, AccessQueue callback (or direct)
+  int64_t acquireEnd = 0, copySubmitted = 0, released = 0, endStart = 0, endReturn = 0;
+  float fenceWaitMs = 0;                            // wait for the copy ring fence (GPU work 3 frames back)
+  int vkResult = 0;                                 // vkQueueSubmit / fence result (VkResult)
+  int64_t marginNs = 0;                             // predicted display time - runtime "now" at xrEndFrame
+  bool rendered = false, copied = false, ended = false, poseMatched = false, dropped = false;
+};
+constexpr size_t kRecordCount = 8192;  // ~110 s at 72 Hz
+FrameRecord g_records[kRecordCount];
+FrameRecord& record(uint64_t seq) { return g_records[seq % kRecordCount]; }
 
 constexpr int kQueueEventId = 0x4C58;  // 'LX'
 constexpr int kRingSize = 3;
@@ -85,6 +113,7 @@ struct CopyRing {
 
 // ---- Per-frame data: filled in Populate, completed in the queue callback -----------
 struct FrameJob {
+  uint64_t seq = 0;
   bool begun = false;
   bool render = false;
   XrTime displayTime = 0;
@@ -133,6 +162,7 @@ struct DisplayState {
   Clock::time_point lastEnd{};
   Clock::time_point submitStart{};
   XrTime lastPredicted = 0;
+  uint64_t seq = 0;  // frames begun this session
 };
 DisplayState g;
 
@@ -299,10 +329,15 @@ void imageBarrier(VkCommandBuffer cmd, VkImage image, uint32_t layers, VkImageLa
 
 bool copyToSwapchain(const FrameJob& job, VkImage dst) {
   CopyRing& r = g.ring;
+  FrameRecord& rec = record(job.seq);
   int i = r.next;
   r.next = (r.next + 1) % kRingSize;
-  if (vk().vkWaitForFences(r.device, 1, &r.fence[i], VK_TRUE, 1000000000ull) != VK_SUCCESS) {
-    LXR_WARN("Copy fence timed out");
+  auto fenceStart = Clock::now();
+  VkResult fr = vk().vkWaitForFences(r.device, 1, &r.fence[i], VK_TRUE, 1000000000ull);
+  rec.fenceWaitMs = msSince(fenceStart);
+  rec.vkResult = fr;
+  if (fr != VK_SUCCESS) {
+    LXR_WARN("Copy fence wait failed (VkResult %d)", fr);
     return false;
   }
   vk().vkResetFences(r.device, 1, &r.fence[i]);
@@ -350,7 +385,10 @@ bool copyToSwapchain(const FrameJob& job, VkImage dst) {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd;
-  return LXR_VK_OK(vk().vkQueueSubmit(r.queue, 1, &si, r.fence[i]));
+  VkResult sr = vk().vkQueueSubmit(r.queue, 1, &si, r.fence[i]);
+  rec.vkResult = sr;
+  rec.copySubmitted = steadyNs();
+  return LXR_VK_OK(sr);
 }
 
 void finishFrame() {
@@ -361,11 +399,17 @@ void finishFrame() {
                                                {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
   const XrCompositionLayerBaseHeader* layers[1] = {reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer)};
   uint32_t layerCount = 0;
+  FrameRecord& rec = record(job.seq);
+  rec.queueCb = steadyNs();
 
   if (job.render && g.swapchain.handle && g.ring.device && c.xr.acquireImage(g.swapchain)) {
+    rec.acquireEnd = steadyNs();
     bool copied = copyToSwapchain(job, g.swapchain.images[g.swapchain.acquiredIndex]);
     c.xr.releaseImage(g.swapchain);
+    rec.released = steadyNs();
+    rec.copied = copied;
     if (copied) {
+      c.stats.framesCopied++;
       for (int e = 0; e < 2; ++e) {
         // Pose Unity rendered with: head (from the input subsystem) * eye relative to the head.
         views[e].pose = job.headValid ? poseMul(job.head, job.eyeInHead[e])
@@ -384,10 +428,17 @@ void finishFrame() {
       layerCount = 1;
     }
   }
+  XrTime xrNow = c.xr.now();
+  rec.marginNs = xrNow ? job.displayTime - xrNow : 0;
+  if (xrNow && xrNow > job.displayTime) c.stats.framesLate++;
+  rec.endStart = steadyNs();
   bool ended = c.xr.endFrame(job.displayTime, layers, layerCount);
+  rec.endReturn = steadyNs();
+  rec.ended = ended;
   if (layerCount) g.framesRendered++;
   if (ended) {
     auto& st = c.stats;
+    st.framesEnded++;
     (layerCount ? st.framesRendered : st.framesEmpty)++;
     auto now = Clock::now();
     if (g.lastEnd != Clock::time_point{}) {
@@ -403,6 +454,63 @@ void finishFrame() {
     g.endPending = false;
   }
   g.endCv.notify_all();
+}
+
+// Frame no longer open for BeforeRender poses (submitted, dropped or stopped).
+void closeOpenFrame() {
+  auto& c = context();
+  std::lock_guard<std::mutex> l(c.head.mutex);
+  c.head.openSeq = 0;
+  c.head.openTime = 0;
+}
+
+// Writes the timing ring as CSV next to linuxxr.log (called when the display stops, not per frame).
+void dumpFrameRecords() {
+  if (g.seq == 0) return;
+  std::string dir = unityLogFilePath();
+  dir = dir.substr(0, dir.find_last_of('/') + 1);
+  std::string path = dir + "frames-" + std::to_string(static_cast<long long>(std::time(nullptr))) + ".csv";
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) {
+    LXR_WARN("Could not write frame timing file %s", path.c_str());
+    return;
+  }
+  std::fprintf(f, "seq,wait_start_ms,wait_ms,begin_ms,predicted_display_ns,period_ns,predicted_delta_ms,skipped,"
+                  "pose_sample_ms,pose_matched,submit_ms,queue_cb_ms,acquire_ms,copy_submitted_ms,release_ms,"
+                  "end_start_ms,end_ms,fence_wait_ms,vk_result,margin_ms,rendered,copied,ended,dropped\n");
+  uint64_t first = g.seq > kRecordCount ? g.seq - kRecordCount + 1 : 1;
+  const FrameRecord& base = record(first);
+  auto ms = [&](int64_t t, int64_t from) { return t && from ? static_cast<double>(t - from) / 1e6 : 0.0; };
+  XrTime prevPredicted = 0;
+  for (uint64_t q = first; q <= g.seq; ++q) {
+    const FrameRecord& r = record(q);
+    if (r.seq != q) continue;
+    double delta = prevPredicted ? static_cast<double>(r.predicted - prevPredicted) / 1e6 : 0.0;
+    prevPredicted = r.predicted;
+    // Times relative to xrWaitFrame return of the same frame (wait_start relative to the first record).
+    std::fprintf(f, "%llu,%.3f,%.3f,%.3f,%lld,%lld,%.3f,%ld,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%d,%d,%d,%d\n",
+                 static_cast<unsigned long long>(q), ms(r.waitStart, base.waitStart), ms(r.waitEnd, r.waitStart),
+                 ms(r.beginEnd, r.waitEnd), static_cast<long long>(r.predicted), static_cast<long long>(r.period), delta,
+                 r.skipped, ms(r.poseSampled, r.waitEnd), r.poseMatched ? 1 : 0, ms(r.submit, r.waitEnd),
+                 ms(r.queueCb, r.waitEnd), ms(r.acquireEnd, r.waitEnd), ms(r.copySubmitted, r.waitEnd),
+                 ms(r.released, r.waitEnd), ms(r.endStart, r.waitEnd), ms(r.endReturn, r.waitEnd), r.fenceWaitMs,
+                 r.vkResult, static_cast<double>(r.marginNs) / 1e6, r.rendered, r.copied, r.ended, r.dropped);
+  }
+  std::fclose(f);
+  LXR_INFO("Frame timing of the last %llu frames written to %s",
+           static_cast<unsigned long long>(g.seq - first + 1), path.c_str());
+}
+
+void logFrameSummary() {
+  auto& st = context().stats;
+  LXR_INFO("Frames: %llu begun, %llu copied, %llu ended (runtime accepted), %llu with image, %llu empty, "
+           "%llu dropped by Unity, %llu display intervals skipped, %llu ended after their display time; "
+           "layer pose matched %llu, fallback %llu",
+           (unsigned long long)st.framesBegun, (unsigned long long)st.framesCopied, (unsigned long long)st.framesEnded,
+           (unsigned long long)st.framesRendered, (unsigned long long)st.framesEmpty,
+           (unsigned long long)st.framesDropped, (unsigned long long)st.framesMissed,
+           (unsigned long long)st.framesLate, (unsigned long long)st.posesMatched,
+           (unsigned long long)st.posesFallback);
 }
 
 void UNITY_INTERFACE_API OnQueueAccess(int eventId, void*) {
@@ -427,12 +535,18 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Gfx_Start(UnitySubsystemHandle, void
   caps->skipPresentToMainScreen = false;
   g.flipY = std::getenv("LINUXXR_FLIP_Y") && std::atoi(std::getenv("LINUXXR_FLIP_Y")) != 0;
   g.directSubmit = std::getenv("LINUXXR_DIRECT_SUBMIT") && std::atoi(std::getenv("LINUXXR_DIRECT_SUBMIT")) != 0;
+  const char* legacy = std::getenv("LINUXXR_LEGACY_POSE_TIMING");
+  context().legacyPoseTiming = legacy && std::atoi(legacy) != 0;
   if (auto* vkIf = unityVulkan()) {
     UnityVulkanInstance ui = vkIf->Instance();
     if (ui.device && context().sessionReady) g.ring.create(ui);
+    // Unity does not expose the queue index within the family.
+    LXR_INFO("Copy queue: Unity graphics queue %p, family %u", static_cast<void*>(ui.graphicsQueue),
+             ui.queueFamilyIndex);
   }
-  LXR_INFO("Display (gfx thread) started%s%s", g.flipY ? ", Y flipped" : "",
-           g.directSubmit ? ", direct submit" : "");
+  LXR_INFO("Display (gfx thread) started%s%s%s", g.flipY ? ", Y flipped" : "",
+           g.directSubmit ? ", direct submit" : "",
+           context().legacyPoseTiming ? ", LEGACY pose timing (LINUXXR_LEGACY_POSE_TIMING)" : "");
   return kUnitySubsystemErrorCodeSuccess;
 }
 
@@ -469,6 +583,8 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Gfx_PopulateNextFrameDesc(UnitySubsy
 
   c.xr.pollEvents();
   if (g.job.begun) {  // Unity never submitted the last frame -> end it empty
+    closeOpenFrame();
+    record(g.job.seq).dropped = true;
     c.xr.endFrame(g.job.displayTime, nullptr, 0);
     g.job.begun = false;
     c.stats.framesDropped++;
@@ -477,24 +593,33 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Gfx_PopulateNextFrameDesc(UnitySubsy
 
   XrFrameState fs;
   auto waitStart = Clock::now();
+  int64_t waitStartNs = steadyNs();
   if (!c.xr.waitFrame(fs)) return kUnitySubsystemErrorCodeSuccess;
+  int64_t waitEndNs = steadyNs();
   FrameStats::ema(c.stats.waitFrameMs, msSince(waitStart));
-  if (fs.predictedDisplayPeriod > 0) {
-    c.stats.displayPeriodMs = static_cast<float>(fs.predictedDisplayPeriod) / 1.0e6f;
-    if (g.lastPredicted > 0 && fs.predictedDisplayTime > g.lastPredicted) {
-      // Each skipped display interval between two of our frames is a missed frame on the headset.
-      double intervals = static_cast<double>(fs.predictedDisplayTime - g.lastPredicted) /
-                         static_cast<double>(fs.predictedDisplayPeriod);
-      long skipped = std::lround(intervals) - 1;
-      if (skipped > 0 && skipped < 1000) c.stats.framesMissed += static_cast<uint64_t>(skipped);
-    }
-  }
+  // Display slots between two consecutive xrWaitFrame predictions that got no frame of ours. This is the
+  // runtime's frame timeline (WiVRn's pacer), not a report of what the headset actually displayed.
+  long skipped = skippedIntervals(g.lastPredicted, fs.predictedDisplayTime, fs.predictedDisplayPeriod);
+  if (fs.predictedDisplayPeriod > 0) c.stats.displayPeriodMs = static_cast<float>(fs.predictedDisplayPeriod) / 1.0e6f;
+  c.stats.framesMissed += static_cast<uint64_t>(skipped);
   g.lastPredicted = fs.predictedDisplayTime;
   if (!c.xr.beginFrame()) return kUnitySubsystemErrorCodeSuccess;
   c.stats.framesBegun++;
   g.job = FrameJob{};
+  g.job.seq = ++g.seq;
   g.job.begun = true;
   g.job.displayTime = fs.predictedDisplayTime;
+  {
+    FrameRecord& rec = record(g.job.seq);
+    rec = FrameRecord{};
+    rec.seq = g.job.seq;
+    rec.waitStart = waitStartNs;
+    rec.waitEnd = waitEndNs;
+    rec.beginEnd = steadyNs();
+    rec.predicted = fs.predictedDisplayTime;
+    rec.period = fs.predictedDisplayPeriod;
+    rec.skipped = skipped;
+  }
   if (!fs.shouldRender) {
     c.stats.framesNoRender++;
     return kUnitySubsystemErrorCodeSuccess;
@@ -514,8 +639,12 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Gfx_PopulateNextFrameDesc(UnitySubsy
     std::lock_guard<std::mutex> l(c.head.mutex);
     c.head.eyeInHead[0] = g.job.eyeInHead[0];
     c.head.eyeInHead[1] = g.job.eyeInHead[1];
+    // Fallback only: the pose Unity renders this frame with is sampled later, in BeforeRender.
     g.job.head = c.head.pose;
     g.job.headValid = c.head.valid;
+    // Open the frame: BeforeRender predicts for this display time and tags the pose with this seq.
+    c.head.openSeq = g.job.seq;
+    c.head.openTime = fs.predictedDisplayTime;
   }
 
   if (!ensureResources(hints)) return kUnitySubsystemErrorCodeSuccess;
@@ -570,6 +699,22 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Gfx_SubmitCurrentFrame(UnitySubsyste
 
   FrameJob job = g.job;
   g.job.begun = false;
+  FrameRecord& rec = record(job.seq);
+  rec.submit = steadyNs();
+  rec.rendered = job.render;
+  {
+    // Layer pose = the pose Unity rendered this frame with (BeforeRender, tagged with this frame).
+    std::lock_guard<std::mutex> l(c.head.mutex);
+    if (!c.legacyPoseTiming && c.head.valid && poseBelongsToFrame(c.head.poseSeq, job.seq)) {
+      job.head = c.head.pose;
+      job.headValid = true;
+      rec.poseMatched = true;
+      rec.poseSampled = c.head.poseSteadyNs;
+    }
+    c.head.openSeq = 0;
+    c.head.openTime = 0;
+  }
+  if (job.render) (rec.poseMatched ? c.stats.posesMatched : c.stats.posesFallback)++;
   IUnityGraphicsVulkan* vkIf = unityVulkan();
 
   if (job.render && vkIf) {
@@ -627,11 +772,18 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Gfx_Stop(UnitySubsystemHandle, void*
   LXR_INFO("Display (gfx thread) stopped: %llu frames requested, %llu sent to the headset",
            static_cast<unsigned long long>(g.populateCalls), static_cast<unsigned long long>(g.framesRendered));
   auto& c = context();
+  closeOpenFrame();
+  {
+    std::lock_guard<std::mutex> l(c.head.mutex);
+    c.head.poseSeq = 0;  // frame numbers restart with the next Play session
+  }
   if (g.job.begun && c.sessionReady) {
     c.xr.endFrame(g.job.displayTime, nullptr, 0);
     g.job.begun = false;
   }
   destroyResources();
+  logFrameSummary();
+  dumpFrameRecords();
   return kUnitySubsystemErrorCodeSuccess;
 }
 
@@ -689,6 +841,7 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API Lifecycle_Initialize(UnitySubsystemH
   g.warnedAccess = false;
   g.lastPopulate = g.lastEnd = g.submitStart = Clock::time_point{};
   g.lastPredicted = 0;
+  g.seq = 0;
 
   UnityXRDisplayGraphicsThreadProvider gfx{};
   gfx.userData = nullptr;
