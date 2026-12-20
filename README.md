@@ -10,6 +10,8 @@ Editor process, debugging works like on Windows with Quest Link: Console, breakp
 Unity's own `com.unity.xr.openxr` has no Linux support (no Linux binary, Play Mode is blocked), which is why this exists.
 Android builds for the Quest keep using Unity OpenXR (Android tab); your game code stays the same.
 
+**PICO 4 series** — A [community-tested SteamVR setup](docs/STEAMVR.md) also runs Unity scenes in Linux Editor Play Mode on a PICO 4 series headset.
+
 ## Features
 
 - Play Mode on a Meta Quest from the **Linux Editor**, via WiVRn (OpenXR runtime, Monado-based).
